@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Syllabus Aur Reminder Tracker</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fc;
+        }
+        .card {
+            background-color: white;
+            border-radius: 1rem;
+            box-shadow: 0 10px 15px rgba(0, 0, 0, 0.1);
+        }
+        .btn-primary {
+            background-color: #4f46e5;
+            color: white;
+            padding: 0.5rem 1rem;
+            border-radius: 0.5rem;
+            transition: background-color 0.2s;
+        }
+        .btn-primary:hover {
+            background-color: #4338ca;
+        }
+        .status-pill {
+            padding: 0.25rem 0.75rem;
+            border-radius: 9999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+    </style>
+</head>
+<body class="min-h-screen p-4 sm:p-8">
+
+    <div id="app" class="max-w-4xl mx-auto">
+        <header class="text-center mb-8">
+            <h1 class="text-3xl font-bold text-gray-800">Mera Syllabus Tracker (Firestore)</h1>
+            <p class="text-gray-500">Apne zaroori tasks aur deadlines ko track karein.</p>
+            <div id="auth-status" class="mt-2 text-sm text-gray-600">Authentication ho rahi hai...</div>
+        </header>
+
+        <main class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+            <!-- Task Addition Form -->
+            <div class="lg:col-span-1 card p-6 h-fit">
+                <h2 class="text-xl font-semibold mb-4 text-gray-700">Naya Task Jodein</h2>
+                <form id="add-task-form" class="space-y-4">
+                    <input type="text" id="task-title" placeholder="Task ka naam (e.g., Assignment 1)" required
+                           class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                    
+                    <textarea id="task-description" placeholder="Vivaran (Description)"
+                              class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" rows="3"></textarea>
+
+                    <input type="date" id="task-deadline" required
+                           class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                    
+                    <select id="task-type" 
+                            class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                        <option value="Assignment">Assignment</option>
+                        <option value="Exam">Exam</option>
+                        <option value="Reading">Reading</option>
+                        <option value="Other">Anye (Other)</option>
+                    </select>
+
+                    <button type="submit" class="w-full btn-primary font-medium">Task Save Karein</button>
+                    <div id="message-box" class="hidden p-3 bg-red-100 text-red-700 border border-red-400 rounded-lg"></div>
+                </form>
+            </div>
+
+            <!-- Task List -->
+            <div class="lg:col-span-2">
+                <div class="card p-6">
+                    <h2 class="text-xl font-semibold mb-4 text-gray-700">Pending Tasks</h2>
+                    <div id="task-list" class="space-y-4">
+                        <p class="text-gray-500" id="loading-message">Tasks load ho rahe hain...</p>
+                    </div>
+                </div>
+            </div>
+
+        </main>
+    </div>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            collection, 
+            addDoc, 
+            onSnapshot, 
+            query, 
+            orderBy, 
+            deleteDoc, 
+            doc,
+            setDoc,
+            serverTimestamp,
+            setLogLevel 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase configuration and global variables (Canvas environment se milte hain)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = null;
+
+        // Firestore path ko sahi tarike se banane ka function
+        // ERROR FIX YAHAN HUA HAI: Ab hum har path segment ko alag se de rahe hain
+        // aur collection() ka use kar rahe hain (5 segments valid hain collection ke liye)
+        const getSyllabusCollectionRef = (db, appId, userId) => {
+            // Path structure: collection/document/collection/document/collection
+            // 'artifacts' / {appId} / 'users' / {userId} / 'syllabus_tracker'
+            return collection(db, 'artifacts', appId, 'users', userId, 'syllabus_tracker');
+        };
+
+        // UI elements
+        const authStatusEl = document.getElementById('auth-status');
+        const addTaskForm = document.getElementById('add-task-form');
+        const taskListEl = document.getElementById('task-list');
+        const loadingMessageEl = document.getElementById('loading-message');
+        const messageBoxEl = document.getElementById('message-box');
+
+        // State (Auth readiness)
+        let isAuthReady = false;
+
+        // --- Utility Functions ---
+
+        const showMessage = (text, isError = false) => {
+            messageBoxEl.textContent = text;
+            messageBoxEl.classList.remove('hidden');
+            if (isError) {
+                messageBoxEl.classList.remove('bg-green-100', 'text-green-700', 'border-green-400');
+                messageBoxEl.classList.add('bg-red-100', 'text-red-700', 'border-red-400');
+            } else {
+                messageBoxEl.classList.remove('bg-red-100', 'text-red-700', 'border-red-400');
+                messageBoxEl.classList.add('bg-green-100', 'text-green-700', 'border-green-400');
+            }
+            setTimeout(() => messageBoxEl.classList.add('hidden'), 3000);
+        };
+
+        const formatTimestamp = (timestamp) => {
+            if (timestamp && timestamp.toDate) {
+                return timestamp.toDate().toLocaleDateString('en-US', {
+                    year: 'numeric', month: 'short', day: 'numeric'
+                });
+            }
+            return 'N/A';
+        };
+
+        const getTimeRemaining = (deadline) => {
+            const now = new Date();
+            const dl = new Date(deadline);
+            const diffTime = dl.getTime() - now.getTime();
+            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+            
+            if (diffDays < 0) return { text: 'Late', color: 'bg-red-500/80 text-white' };
+            if (diffDays === 0) return { text: 'Aaj (Today)', color: 'bg-yellow-500/80 text-gray-900' };
+            if (diffDays === 1) return { text: 'Kal (Tomorrow)', color: 'bg-yellow-300/80 text-gray-900' };
+            if (diffDays <= 7) return { text: `${diffDays} Din (Days) Baaki`, color: 'bg-orange-200/80 text-gray-900' };
+            return { text: `${diffDays} Din (Days) Baaki`, color: 'bg-indigo-200/80 text-gray-900' };
+        };
+
+
+        // --- Firestore Operations ---
+
+        const addTask = async (taskData) => {
+            if (!db || !isAuthReady) {
+                showMessage('Authentication abhi complete nahi hui hai. Kripya thoda intezaar karein.', true);
+                return;
+            }
+            
+            try {
+                const syllabusRef = getSyllabusCollectionRef(db, appId, userId);
+                await addDoc(syllabusRef, {
+                    ...taskData,
+                    completed: false,
+                    createdAt: serverTimestamp(),
+                    userId: userId 
+                });
+                showMessage('Task safaltapoorvak jod diya gaya hai!');
+                addTaskForm.reset();
+            } catch (error) {
+                console.error("Task jodne mein galti:", error);
+                showMessage(`Task jodne mein galti hui: ${error.message}`, true);
+            }
+        };
+
+        const toggleTaskCompletion = async (taskId, currentStatus) => {
+            if (!db || !isAuthReady) return;
+
+            try {
+                // Document reference ke liye, humein 6 segments ka path chahiye:
+                // collection / document / collection / document / collection / document
+                const docRef = doc(db, 'artifacts', appId, 'users', userId, 'syllabus_tracker', taskId);
+                await setDoc(docRef, { completed: !currentStatus }, { merge: true });
+            } catch (error) {
+                console.error("Task status update mein galti:", error);
+            }
+        };
+
+        const deleteTask = async (taskId) => {
+            if (!db || !isAuthReady) return;
+            
+            // Custom Confirmation Modal
+            if (!window.confirm("Kya aap sach mein yeh task hatana chahte hain?")) {
+                return;
+            }
+
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'users', userId, 'syllabus_tracker', taskId);
+                await deleteDoc(docRef);
+                showMessage('Task safaltapoorvak hata diya gaya hai.');
+            } catch (error) {
+                console.error("Task hatane mein galti:", error);
+                showMessage(`Task hatane mein galti hui: ${error.message}`, true);
+            }
+        };
+
+        // --- UI Rendering and Event Listeners ---
+
+        const renderTasks = (tasks) => {
+            taskListEl.innerHTML = ''; // List ko saaf karein
+            
+            if (tasks.length === 0) {
+                taskListEl.innerHTML = '<p class="text-gray-500 p-4 bg-gray-50 rounded-lg">Abhi koi tasks nahi hai. Upar se naya task jodein!</p>';
+                return;
+            }
+
+            // Tasks ko JavaScript mein deadline ke hisaab se sort karein
+            // Firestore indexing issue se bachne ke liye
+            tasks.sort((a, b) => new Date(a.deadline) - new Date(b.deadline));
+
+
+            tasks.forEach(task => {
+                const timeRemaining = getTimeRemaining(task.deadline);
+                const statusColor = task.completed ? 'bg-green-500/80 text-white' : timeRemaining.color;
+                const statusText = task.completed ? 'Poora Hua' : timeRemaining.text;
+
+                const taskItem = document.createElement('div');
+                taskItem.className = `p-4 border-l-4 ${task.completed ? 'border-green-500 opacity-70' : 'border-indigo-500'} card flex justify-between items-start transition duration-150 ease-in-out`;
+                taskItem.dataset.id = task.id;
+
+                taskItem.innerHTML = `
+                    <div class="flex-1 min-w-0 pr-4">
+                        <h3 class="text-lg font-semibold text-gray-800 break-words">${task.title}</h3>
+                        <p class="text-sm text-gray-500 truncate mb-1">${task.description || 'No description'}</p>
+                        <div class="flex items-center space-x-3 text-sm mt-1">
+                            <span class="text-gray-600 font-medium">Type: ${task.type}</span>
+                            <span class="text-gray-600 font-medium">Deadline: ${formatTimestamp(task.deadline)}</span>
+                        </div>
+                    </div>
+                    <div class="flex flex-col items-end space-y-2">
+                        <span class="status-pill ${statusColor}">${statusText}</span>
+                        <div class="flex space-x-2">
+                            <button data-action="toggle" class="text-sm px-2 py-1 rounded-lg ${task.completed ? 'bg-yellow-500 text-white hover:bg-yellow-600' : 'bg-green-500 text-white hover:bg-green-600'}">
+                                ${task.completed ? 'Undo' : 'Complete'}
+                            </button>
+                            <button data-action="delete" class="text-sm px-2 py-1 rounded-lg bg-red-500 text-white hover:bg-red-600">
+                                Delete
+                            </button>
+                        </div>
+                    </div>
+                `;
+
+                taskListEl.appendChild(taskItem);
+            });
+        };
+
+        const listenForTasks = () => {
+            if (!db || !isAuthReady) {
+                loadingMessageEl.textContent = 'Tasks dekhne ke liye authentication ka intezaar hai.';
+                return;
+            }
+
+            try {
+                const syllabusRef = getSyllabusCollectionRef(db, appId, userId);
+                
+                // Firestore se real-time updates ke liye onSnapshot ka upyog
+                onSnapshot(syllabusRef, (snapshot) => {
+                    const tasks = [];
+                    snapshot.forEach(doc => {
+                        // Deadlines ko Date object mein convert karein for accurate sorting
+                        const data = doc.data();
+                        tasks.push({ 
+                            id: doc.id, 
+                            ...data,
+                            deadline: data.deadline instanceof Date ? data.deadline : (data.deadline ? new Date(data.deadline) : null)
+                        });
+                    });
+                    loadingMessageEl.classList.add('hidden');
+                    renderTasks(tasks);
+                }, (error) => {
+                    console.error("Real-time data fetch mein galti:", error);
+                    loadingMessageEl.textContent = 'Tasks fetch karne mein galti hui.';
+                });
+
+            } catch (error) {
+                console.error("Firestore listen mein galti:", error);
+            }
+        };
+
+        // --- Initialization ---
+
+        const initFirebase = async () => {
+            // Firestore logging enable karein
+            setLogLevel('debug');
+
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                authStatusEl.textContent = 'Authentication shuru ho rahi hai...';
+
+                // Auth state change listener set karein
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        authStatusEl.innerHTML = `Signed in as: <code class="bg-gray-200 p-1 rounded text-xs">${userId}</code>`;
+                        isAuthReady = true;
+                        // Authentication ready hone ke baad data listen karna shuru karein
+                        listenForTasks();
+                    } else {
+                        // Custom token ya anonymous sign-in ka prayas karein
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                            // Anonymous user ka ID yahan set hoga jab onAuthStateChanged trigger hoga
+                        }
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase initialization mein galti:", error);
+                authStatusEl.textContent = `Error: Firebase init failed. ${error.message}`;
+                showMessage(`Firebase init mein galti: ${error.message}`, true);
+            }
+        };
+
+        // --- Event Handlers ---
+
+        addTaskForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const taskData = {
+                title: document.getElementById('task-title').value,
+                description: document.getElementById('task-description').value,
+                deadline: document.getElementById('task-deadline').value, // Date string rakhein
+                type: document.getElementById('task-type').value,
+                completed: false,
+            };
+            addTask(taskData);
+        });
+
+        taskListEl.addEventListener('click', (e) => {
+            const button = e.target;
+            const action = button.dataset.action;
+            const taskItem = button.closest('[data-id]');
+            if (!taskItem) return;
+            
+            const taskId = taskItem.dataset.id;
+            
+            if (action === 'delete') {
+                deleteTask(taskId);
+            } else if (action === 'toggle') {
+                // Current status nikalne ke liye DOM se check karna thoda tricky hai
+                // Isliye hum seedhe Firestore ko current ID ke saath update kar denge.
+                // onSnapshot callback wapas update kar dega.
+                // Simple implementation: मान लें कि toggle action hamesha status ko palat deta hai
+                // (better approach is to read the state first, but for simplicity we rely on merge)
+                // Hum data ko read nahi kar rahe, toh hume current state nikalna hoga, ya bas toggle karna hoga.
+                // Kyunki hum setDoc use kar rahe hain merge ke saath, hum bas current 'completed' status ka ulta bhej sakte hain.
+                
+                // Since we don't have the current state easily, let's look up the current visual state for the demo
+                const isCompleted = !taskItem.classList.contains('opacity-70'); // crude check based on rendering logic
+                
+                // Toggle state
+                toggleTaskCompletion(taskId, isCompleted);
+            }
+        });
+
+        // Initialize jab window load ho jaye
+        window.onload = initFirebase;
+
+    </script>
+</body>
+</html>
